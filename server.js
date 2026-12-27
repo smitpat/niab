@@ -12,6 +12,8 @@ const HOST_GRACE_MS = 30000;
 const ROOM_IDLE_MS = 2 * 60 * 60 * 1000;
 const NAMES = ["Tony Tony Chopper", "Bepo", "Karoo", "Moo Deng", "Capybara", "Red Panda", "Sakura", "Daisy", "Peony", "Matcha Mochi", "Sonny Angel", "Smiski"];
 
+const AVATARS = ['🦊 Sneaky Fox', '🐼 Snack Panda', '🐸 Disco Frog', '🦄 Glitter Unicorn', '🐙 Juggling Octopus', '🦖 Tiny Rex', '🐧 Fancy Penguin', '🦥 Turbo Sloth', '🦉 Night Owl', '🐝 Busy Bee', '🦩 Yoga Flamingo', '🐨 Sleepy Koala', '🦝 Trash Bandit', '🐳 Singing Whale', '🦁 Shy Lion', '🐢 Speedy Turtle'];
+const pickAvatar = room => { const used = Object.values(room.players).map(p => p.avatar); const free = AVATARS.filter(a => !used.includes(a)); return shuffle(free.length ? free : AVATARS)[0]; };
 const shuffle = a => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const clamp = (v, min, max, def) => Math.min(max, Math.max(min, parseInt(v) || def));
 const clean = s => String(s || '').replace(/[<>&"'`]/g, '').trim().slice(0, 20);
@@ -23,7 +25,7 @@ const newTurn = (room) => { room.turnState = { id: (room.turnState?.id || 0) + 1
 function sync(room, only) {
     const { bucket, activeBucket, timer, hostTimer, players, turnState: t, ...pub } = room;
     const safe = {};
-    for (const [n, p] of Object.entries(players)) safe[n] = { team: p.team, wordsSubmitted: p.wordsSubmitted, wordCount: p.wordCount, online: p.online };
+    for (const [n, p] of Object.entries(players)) safe[n] = { avatar: p.avatar, team: p.team, wordsSubmitted: p.wordsSubmitted, wordCount: p.wordCount, online: p.online };
     const actor = room.state === 'playing' ? actorOf(room) : null;
     const left = t.status === 'running' ? Math.max(0, t.endsAt - Date.now()) : t.left * 1000;
     for (const [n, p] of Object.entries(players)) {
@@ -99,7 +101,7 @@ io.on('connection', (socket) => {
     });
 
     function seat(room, name, clientId) {
-        room.players[name] = { team: -1, wordsSubmitted: false, wordCount: 0, ...room.players[name], socketId: socket.id, clientId, online: true };
+        room.players[name] = { team: -1, wordsSubmitted: false, wordCount: 0, avatar: room.players[name]?.avatar || pickAvatar(room), ...room.players[name], socketId: socket.id, clientId, online: true };
         socket.data = { room: room.id, name };
         room.touched = Date.now();
         if (name.toLowerCase() === 'sharky' || !room.host) room.host = name;
