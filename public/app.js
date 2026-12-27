@@ -190,10 +190,29 @@ function updateStatusRoster(roomData) {
 
 document.getElementById('btn-start-submit').addEventListener('click', () => socket.emit('startGamePhase', myRoom));
 
+const WORD_WARNINGS = {
+    proper: ['looks like a proper noun (a name). Sure you want it?', 'bg-yellow-100 text-yellow-800'],
+    unknown: ["isn't in our dictionary. Check the spelling, or keep it if it's a name.", 'bg-yellow-100 text-yellow-800'],
+    other: ["doesn't look like a noun. Try a person, place or thing.", 'bg-red-100 text-red-700']
+};
+
 function setupWordInputs() {
     const container = document.getElementById('word-inputs'); container.innerHTML = ''; 
-    for (let i = 0; i < myWordsReq; i++) container.innerHTML += `<input type="text" class="word-entry w-full p-3 border rounded-lg" placeholder="Noun ${i+1}">`;
+    for (let i = 0; i < myWordsReq; i++) container.innerHTML += `<input type="text" class="word-entry w-full p-3 border rounded-lg" placeholder="Noun ${i+1}" autocapitalize="off" maxlength="60"><p class="word-hint hidden text-sm font-bold rounded-lg p-2" role="status"></p>`;
     document.querySelectorAll('.word-entry').forEach(input => {
+        const hint = input.nextElementSibling;
+        input.addEventListener('input', () => hint.classList.add('hidden'));
+        // 'change' fires when the player moves on from a box they edited. It only warns, never blocks.
+        input.addEventListener('change', () => {
+            const word = input.value.trim();
+            if (!word) return;
+            socket.emit('checkWord', word, kind => {
+                const warning = WORD_WARNINGS[kind];
+                if (input.value.trim() !== word || !warning) return;
+                hint.innerText = `"${word}" ${warning[0]}`;
+                hint.className = `word-hint text-sm font-bold rounded-lg p-2 ${warning[1]}`;
+            });
+        });
         input.addEventListener('input', () => {
             const currentCount = Array.from(document.querySelectorAll('.word-entry')).filter(inp => inp.value.trim() !== '').length;
             socket.emit('updateWordCount', { roomCode: myRoom, playerName: myName, count: currentCount });
