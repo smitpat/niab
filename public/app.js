@@ -66,9 +66,12 @@ function showScreen(screenName) {
     }
 }
 
+const face = (room, n) => (room.players[n]?.avatar || '🙂').split(' ')[0];
+const title = (room, n) => (room.players[n]?.avatar || '').split(' ').slice(1).join(' ');
+
 function updateBanner(roomData) {
     document.getElementById('bannerRoomCode').innerText = myRoom;
-    document.getElementById('bannerPlayer').innerText = myName;
+    document.getElementById('bannerPlayer').innerText = `${face(roomData, myName)} ${myName}`;
     
     if (roomData && roomData.players[myName] && roomData.players[myName].team !== -1) {
         document.getElementById('bannerTeamContainer').classList.remove('hidden');
@@ -125,16 +128,18 @@ socket.on('roomJoined', ({ roomCode, playerName }) => {
     myRoom = roomCode; myName = playerName; setOffline(false);
     localStorage.setItem('niab_playerName', myName); localStorage.setItem('niab_roomCode', myRoom);
     document.getElementById('displayRoomCode').innerText = roomCode;
+    history.replaceState(null, '', '/');
 });
 
 socket.on('roomGone', () => {
     localStorage.removeItem('niab_roomCode'); myRoom = '';
     alert('That room no longer exists (the server may have restarted). Please start a new one.');
-    window.location.reload();
+    window.location.href = '/';
 });
 
 socket.on('updateRoom', (roomData) => {
     isHost = (roomData.host === myName); myWordsReq = roomData.settings.wordsPerPlayer; numTeams = roomData.settings.numTeams;
+    document.getElementById('btn-share').classList.toggle('hidden', !isHost);
     document.getElementById('btn-start-submit').classList.toggle('hidden', !(isHost && roomData.state === 'lobby'));
     renderLobbyOrGame(roomData);
 });
@@ -170,7 +175,7 @@ function updateLobbyRoster(roomData) {
         const pInfo = roomData.players[pName];
         const isOnline = pInfo.online ? '' : '<span class="text-red-500 text-xs">(Offline)</span>';
         const hostCrown = pName === roomData.host ? '👑' : '';
-        rosterDiv.innerHTML += `<div class="flex justify-between items-center py-2 border-b last:border-0"><span class="font-medium">${pName} ${hostCrown} ${isOnline}</span><span class="text-sm text-gray-500">Unassigned</span></div>`;
+        rosterDiv.innerHTML += `<div class="flex justify-between items-center py-2 border-b last:border-0"><span class="font-medium"><span class="face">${face(roomData, pName)}</span>${pName} ${hostCrown} ${isOnline}</span><span class="text-sm text-gray-500">${title(roomData, pName)}</span></div>`;
     });
 }
 
@@ -179,7 +184,7 @@ function updateStatusRoster(roomData) {
     Object.keys(roomData.players).forEach(pName => {
         const pInfo = roomData.players[pName];
         const statusIcon = pInfo.wordsSubmitted ? '✅' : '✍️';
-        statusDiv.innerHTML += `<div class="flex justify-between py-1"><span>${pName}</span><span>${pInfo.wordCount} / ${myWordsReq} ${statusIcon}</span></div>`;
+        statusDiv.innerHTML += `<div class="flex justify-between py-1"><span>${face(roomData, pName)} ${pName}</span><span>${pInfo.wordCount} / ${myWordsReq} ${statusIcon}</span></div>`;
     });
 }
 
@@ -227,7 +232,7 @@ function renderTeamReview(roomData) {
                 for(let i = 0; i < roomData.settings.numTeams; i++) options += `<option value="${i}" ${teamIndex === i ? 'selected' : ''}>Move to ${roomData.teams[i].name}</option>`;
                 controlHtml = `<select class="review-team-selector bg-gray-100 border rounded px-1 text-xs py-1" data-player="${pName}">${options}</select>`;
             }
-            return `<div class="flex justify-between items-center py-2 border-b last:border-0"><span class="font-medium text-gray-700">${pName} ${hostCrown}</span>${controlHtml}</div>`;
+            return `<div class="flex justify-between items-center py-2 border-b last:border-0"><span class="font-medium text-gray-700">${face(roomData, pName)} ${pName} ${hostCrown}</span>${controlHtml}</div>`;
         }).join('');
         if (team.members.length === 0) membersHtml = `<div class="text-sm text-gray-400 italic py-2">No members</div>`;
         rosterDiv.innerHTML += `<div class="bg-white border-2 border-indigo-100 rounded-xl p-4 shadow-sm"><h3 class="font-black text-lg text-indigo-700 border-b-2 border-indigo-50 pb-2 mb-2">${team.name}</h3><div class="space-y-1">${membersHtml}</div></div>`;
@@ -284,7 +289,7 @@ function updateGameUI(room) {
     const { id, status, msLeft, pausedBy } = room.turnState;
     turnId = id; currentWord = room.word;
     const away = !room.players[actor]?.online;
-    $('turn-indicator').innerText = mine ? "It's your turn!" : `${actor}'s Turn (${team.name})${away ? ' - offline' : ''}`;
+    $('turn-indicator').innerText = mine ? "It's your turn!" : `${face(room, actor)} ${actor}'s Turn (${team.name})${away ? ' - offline' : ''}`;
 
     clearInterval(turnInterval);
     isTurnActive = status === 'running';
@@ -340,3 +345,26 @@ function showWinner(room) {
     $('final-scores').innerHTML = sorted.map((t, i) => `<div class="flex justify-between border-b pb-1"><span>${['🥇','🥈','🥉'][i] || ''} ${t.name}</span><span class="text-indigo-600 font-black">${t.score}</span></div>`).join('');
     showScreen('winner'); show('game-banner', false); launchConfetti(); playBeep(783.99, 0.4, 'square');
 }
+
+// --- SHARE LINK AND HOW TO PLAY ---
+$('btn-share').addEventListener('click', async () => {
+    const url = `${location.origin}/?room=${myRoom}`;
+    try {
+        if (navigator.share) return await navigator.share({ title: 'Smit in a Bucket', text: 'Join my game!', url });
+        await navigator.clipboard.writeText(url);
+        $('share-note').innerText = 'Link copied. Paste it to your friends.';
+    } catch (e) {
+        if (e.name !== 'AbortError') $('share-note').innerText = url;
+    }
+});
+$('btn-help').addEventListener('click', () => $('help').showModal());
+
+// Opened from an invite link: fill in the code and hide the host form.
+window.addEventListener('load', () => {
+    const code = (new URLSearchParams(location.search).get('room') || '').toUpperCase();
+    if (!/^[A-Z0-9]{4}$/.test(code)) return;
+    $('joinCode').value = code;
+    show('host-panel', false);
+    show('invite-note', true);
+    if (localStorage.getItem('niab_roomCode') !== code) show('btn-rejoin', false);
+});
