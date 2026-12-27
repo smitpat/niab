@@ -2,6 +2,8 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 
+const classify = require('./words');
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
@@ -109,6 +111,8 @@ io.on('connection', (socket) => {
         socket.emit('roomJoined', { roomCode: room.id, playerName: name });
         sync(room);
     }
+
+    socket.on('checkWord', (word, reply) => { if (typeof reply === 'function') reply(classify(word)); });
 
     socket.on('createRoom', (data) => {
         const { playerName, clientId, settings = {} } = data || {};
