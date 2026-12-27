@@ -10,7 +10,31 @@ let numTeams = 2;
 let turnInterval;
 let currentTimeLeft = 0;
 let isTurnActive = false;
-let activePlayerNameGlobal = '';
+let turnId = 0;
+let currentWord = null;
+let wakeLock = null;
+let clientId = localStorage.getItem('niab_clientId');
+if (!clientId) { clientId = Math.random().toString(36).slice(2) + Date.now().toString(36); localStorage.setItem('niab_clientId', clientId); }
+
+function rejoin() { if (myRoom) socket.emit('joinRoom', { roomCode: myRoom, playerName: myName, clientId }); }
+// Every reconnect gets a new socket id, so the seat has to be claimed again.
+socket.on('connect', rejoin);
+socket.on('needRejoin', rejoin);
+socket.on('disconnect', () => setOffline(true));
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !myRoom) return;
+    if (socket.connected) rejoin(); else socket.connect();
+});
+function setOffline(off) {
+    let el = document.getElementById('offline-bar');
+    if (!el) {
+        el = document.createElement('div'); el.id = 'offline-bar';
+        el.className = 'fixed top-0 left-0 w-full bg-yellow-400 text-center font-bold p-2 z-50';
+        el.innerText = 'Reconnecting… (the server can take about a minute to wake)';
+        document.body.appendChild(el);
+    }
+    el.classList.toggle('hidden', !off);
+}
 
 window.onload = () => {
     const savedName = localStorage.getItem('niab_playerName');
@@ -20,7 +44,7 @@ window.onload = () => {
         document.getElementById('btn-rejoin').classList.remove('hidden');
         document.getElementById('btn-rejoin').onclick = () => {
             myName = savedName;
-            socket.emit('joinRoom', { roomCode: savedRoom, playerName: myName });
+            socket.emit('joinRoom', { roomCode: savedRoom, playerName: myName, clientId });
         };
     }
 };
@@ -86,28 +110,32 @@ document.getElementById('btn-create').addEventListener('click', () => {
     myName = document.getElementById('playerName').value || 'Host';
     const settings = { numTeams: parseInt(document.getElementById('numTeams').value), wordsPerPlayer: parseInt(document.getElementById('wordsReq').value), baseTime: parseInt(document.getElementById('baseTime').value) };
     myWordsReq = settings.wordsPerPlayer; numTeams = settings.numTeams;
-    socket.emit('createRoom', { playerName: myName, settings });
+    socket.emit('createRoom', { playerName: myName, clientId, settings });
 });
 
 document.getElementById('btn-join').addEventListener('click', () => {
     myName = document.getElementById('playerName').value || 'Player';
     const roomCode = document.getElementById('joinCode').value.toUpperCase();
-    socket.emit('joinRoom', { roomCode, playerName: myName });
+    socket.emit('joinRoom', { roomCode, playerName: myName, clientId });
 });
 
 socket.on('errorMsg', (msg) => alert(msg));
 
-socket.on('roomJoined', ({ roomCode, isHost: hostStatus, roomData }) => {
-    myRoom = roomCode; isHost = hostStatus; myWordsReq = roomData.settings.wordsPerPlayer; numTeams = roomData.settings.numTeams;
+socket.on('roomJoined', ({ roomCode, playerName }) => {
+    myRoom = roomCode; myName = playerName; setOffline(false);
     localStorage.setItem('niab_playerName', myName); localStorage.setItem('niab_roomCode', myRoom);
     document.getElementById('displayRoomCode').innerText = roomCode;
-    renderLobbyOrGame(roomData);
+});
+
+socket.on('roomGone', () => {
+    localStorage.removeItem('niab_roomCode'); myRoom = '';
+    alert('That room no longer exists (the server may have restarted). Please start a new one.');
+    window.location.reload();
 });
 
 socket.on('updateRoom', (roomData) => {
-    isHost = (roomData.host === myName);
-    if (isHost && roomData.state === 'lobby') document.getElementById('btn-start-submit').classList.remove('hidden');
-    else document.getElementById('btn-start-submit').classList.add('hidden');
+    isHost = (roomData.host === myName); myWordsReq = roomData.settings.wordsPerPlayer; numTeams = roomData.settings.numTeams;
+    document.getElementById('btn-start-submit').classList.toggle('hidden', !(isHost && roomData.state === 'lobby'));
     renderLobbyOrGame(roomData);
 });
 
@@ -116,11 +144,24 @@ function renderLobbyOrGame(roomData) {
     
     if (roomData.state === 'lobby') { updateLobbyRoster(roomData); showScreen('lobby'); } 
     else if (roomData.state === 'submitting') {
-        if (!roomData.players[myName].wordsSubmitted && document.getElementById('word-inputs').innerHTML === '') setupWordInputs();
+        const done = roomData.players[myName].wordsSubmitted;
+        if (!done && document.getElementById('word-inputs').innerHTML === '') setupWordInputs();
+        document.getElementById('submission-area').classList.toggle('hidden', done);
+        document.getElementById('waiting-area').classList.toggle('hidden', !done);
+        let force = document.getElementById('btn-force');
+        if (!force) {
+            force = document.createElement('button'); force.id = 'btn-force';
+            force.className = 'w-full bg-gray-700 text-white font-bold p-3 rounded-lg mt-3';
+            force.innerText = 'Continue without missing players';
+            force.onclick = () => confirm('Skip anyone who has not submitted?') && socket.emit('forceReview');
+            document.getElementById('submit-screen').appendChild(force);
+        }
+        force.classList.toggle('hidden', !isHost);
         updateStatusRoster(roomData); showScreen('submit');
     } 
     else if (roomData.state === 'team_review') { renderTeamReview(roomData); showScreen('review'); } 
     else if (roomData.state === 'playing') { updateGameUI(roomData); showScreen('game'); }
+    else if (roomData.state === 'gameover') showWinner(roomData);
 }
 
 function updateLobbyRoster(roomData) {
@@ -160,8 +201,6 @@ document.getElementById('btn-submit-words').addEventListener('click', () => {
     const words = Array.from(inputs).map(input => input.value.trim()).filter(w => w !== '');
     if (words.length < myWordsReq) return alert('Please fill out all your words!');
     socket.emit('submitWords', { roomCode: myRoom, playerName: myName, words });
-    document.getElementById('submission-area').classList.add('hidden');
-    document.getElementById('waiting-area').classList.remove('hidden');
 });
 
 document.getElementById('btn-hurry-up').addEventListener('click', () => {
@@ -208,181 +247,96 @@ function renderTeamReview(roomData) {
 document.getElementById('btn-confirm-teams').addEventListener('click', () => socket.emit('confirmTeamsAndStart', myRoom));
 
 // --- GAMEPLAY ---
-socket.on('startRound', (roomData) => {
-    updateGameUI(roomData); showScreen('game');
-});
+// The server owns the turn; this only draws whatever it last sent, so it is safe to redraw any time.
+const $ = id => document.getElementById(id);
+const show = (id, yes) => $(id).classList.toggle('hidden', !yes);
 
-function updateGameUI(roomData) {
-const roundNames = ['Round 1: Description', 'Round 2: One Word', 'Round 3: Act It Out'];
-    document.getElementById('displayRound').innerText = roundNames[roomData.round - 1] || 'Bonus Round';
-    
-    const scoreboard = document.getElementById('scoreboard');
-    scoreboard.innerHTML = roomData.teams.map(t => {
-        return `
-            <div class="bg-white p-2 rounded-lg shadow-sm border border-gray-200 flex flex-col justify-center leading-tight">
-                <span class="text-gray-700 font-bold mb-1 truncate">${t.name}</span>
-                <span class="text-indigo-600 font-black text-2xl">${t.score}</span>
-            </div>
-        `;
-    }).join('');
-    
-    const currentTeamIdx = roomData.turn.teamIndex;
-    const currentTeam = roomData.teams[currentTeamIdx];
-    if(currentTeam.members.length === 0) return; 
-
-    const activePlayerName = currentTeam.members[roomData.turn.playerIndices[currentTeamIdx]];
-    const isMyTurn = activePlayerName === myName;
-    
-    activePlayerNameGlobal = activePlayerName;
-    
-    const myTeamIndex = roomData.players[myName].team;
-    const isTeammate = (myTeamIndex === roomData.turn.teamIndex) && !isMyTurn;
-
-    document.getElementById('turn-indicator').innerText = isMyTurn ? "It's your turn!" : `${activePlayerName}'s Turn (${currentTeam.name})`;
-
-    // Check for Carry-Over time visually before turn starts
-    const timerDisplay = document.getElementById('displayTimer');
-    if (roomData.carryOver && roomData.carryOver.teamIndex === currentTeamIdx) {
-        timerDisplay.innerText = `00:${roomData.carryOver.time.toString().padStart(2, '0')}`;
-        timerDisplay.classList.replace('text-red-500', 'text-yellow-500'); // Visually indicate carry-over
-    } else {
-        timerDisplay.innerText = `00:${roomData.settings.baseTime.toString().padStart(2, '0')}`;
-        timerDisplay.classList.remove('text-yellow-500', 'text-red-500');
-    }
-
-    document.getElementById('btn-pause').classList.add('hidden');
-
-    if (isMyTurn) {
-        document.getElementById('active-player-view').classList.add('hidden');
-        document.getElementById('waiting-player-view').classList.remove('hidden');
-        document.getElementById('btn-start-turn').classList.remove('hidden');
-        document.getElementById('teammate-controls').classList.add('hidden');
-    } else {
-        document.getElementById('active-player-view').classList.add('hidden');
-        document.getElementById('waiting-player-view').classList.remove('hidden');
-        document.getElementById('btn-start-turn').classList.add('hidden');
-        
-        if (isTeammate) document.getElementById('teammate-controls').classList.remove('hidden');
-        else document.getElementById('teammate-controls').classList.add('hidden');
-    }
+function drawTime(sec) {
+    $('displayTimer').innerText = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+    $('displayTimer').className = `text-2xl font-black w-14 text-right ${sec <= 10 ? 'text-red-500' : 'text-green-500'}`;
 }
 
-document.getElementById('btn-start-turn').addEventListener('click', () => {
-    socket.emit('startTurn', myRoom);
-    document.getElementById('btn-start-turn').classList.add('hidden');
-});
-
-function startTimerClientSide(time) {
-    currentTimeLeft = time;
-    isTurnActive = true;
-    
-    document.getElementById('btn-pause').classList.remove('hidden');
-
-    const timerDisplay = document.getElementById('displayTimer');
-    timerDisplay.innerText = `00:${currentTimeLeft.toString().padStart(2, '0')}`;
-    timerDisplay.classList.remove('text-red-500', 'text-yellow-500');
-    timerDisplay.classList.add(currentTimeLeft <= 10 ? 'text-red-500' : 'text-green-500');
-
-    turnInterval = setInterval(() => {
-        currentTimeLeft--;
-        timerDisplay.innerText = `00:${currentTimeLeft.toString().padStart(2, '0')}`;
-        
-        if (currentTimeLeft === 10) { timerDisplay.classList.remove('text-green-500'); timerDisplay.classList.add('text-red-500'); playBeep(800, 0.1); } 
-        else if (currentTimeLeft < 10 && currentTimeLeft > 0) playBeep(800, 0.1);
-        else if (currentTimeLeft === 0) playBeep(400, 0.5); 
-        
-        if (currentTimeLeft <= 0) {
-            clearInterval(turnInterval);
-            isTurnActive = false;
-            document.getElementById('btn-pause').classList.add('hidden');
-            if (myName === activePlayerNameGlobal) socket.emit('endTurn', myRoom);
-        }
-    }, 1000);
+function runTimer(msLeft) {
+    const endsAt = Date.now() + msLeft; // wall clock, so a throttled or sleeping tab catches up
+    const tick = () => {
+        const sec = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+        if (sec !== currentTimeLeft && sec <= 10) playBeep(sec ? 800 : 400, sec ? 0.1 : 0.5);
+        currentTimeLeft = sec; drawTime(sec);
+        if (!sec) clearInterval(turnInterval);
+    };
+    currentTimeLeft = Math.ceil(msLeft / 1000); drawTime(currentTimeLeft);
+    turnInterval = setInterval(tick, 250);
 }
 
-socket.on('turnStarted', ({ time, activePlayerName, word }) => {
-    if (activePlayerName === myName) {
-        document.getElementById('active-player-view').classList.remove('hidden');
-        document.getElementById('waiting-player-view').classList.add('hidden');
-        document.getElementById('current-word').innerText = word;
-    }
-    startTimerClientSide(time);
-});
+async function keepAwake(on) {
+    try {
+        if (on && (!wakeLock || wakeLock.released)) wakeLock = await navigator.wakeLock.request('screen');
+        if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (e) { /* unsupported or low battery */ }
+}
 
-document.getElementById('btn-pause').addEventListener('click', () => {
-    if (!isTurnActive) return;
-    socket.emit('pauseGame', { roomCode: myRoom, timeLeft: currentTimeLeft, playerName: myName });
-});
+function updateGameUI(room) {
+    const roundNames = ['Round 1: Description', 'Round 2: One Word', 'Round 3: Act It Out'];
+    $('displayRound').innerText = roundNames[room.round - 1] || 'Bonus Round';
+    $('scoreboard').innerHTML = room.teams.map(t => `<div class="bg-white p-2 rounded-lg shadow-sm border border-gray-200"><span class="block text-gray-700 font-bold truncate">${t.name}</span><span class="text-indigo-600 font-black text-2xl">${t.score}</span></div>`).join('');
 
-document.getElementById('btn-resume').addEventListener('click', () => socket.emit('resumeGame', myRoom));
+    const team = room.teams[room.turn.teamIndex], actor = room.actor, mine = actor === myName;
+    const { id, status, msLeft, pausedBy } = room.turnState;
+    turnId = id; currentWord = room.word;
+    const away = !room.players[actor]?.online;
+    $('turn-indicator').innerText = mine ? "It's your turn!" : `${actor}'s Turn (${team.name})${away ? ' - offline' : ''}`;
 
-socket.on('gamePaused', ({ timeLeft, playerName }) => {
     clearInterval(turnInterval);
-    isTurnActive = false;
-    currentTimeLeft = timeLeft; 
-    document.getElementById('displayTimer').innerText = `00:${currentTimeLeft.toString().padStart(2, '0')}`;
-    
-    document.getElementById('pause-overlay').classList.remove('hidden');
-    document.getElementById('pause-text').innerText = `Paused by ${playerName}`;
-});
+    isTurnActive = status === 'running';
+    if (isTurnActive) runTimer(msLeft);
+    else drawTime(status === 'paused' ? Math.ceil(msLeft / 1000) : (room.carryOver?.time || room.settings.baseTime));
 
-socket.on('gameResumed', () => {
-    document.getElementById('pause-overlay').classList.add('hidden');
-    startTimerClientSide(currentTimeLeft);
-});
+    show('pause-overlay', status === 'paused');
+    $('pause-text').innerText = `Paused by ${pausedBy}`;
+    show('btn-pause', isTurnActive);
+    show('active-player-view', mine && status !== 'idle');
+    show('waiting-player-view', !(mine && status !== 'idle'));
+    $('current-word').innerText = room.word || '';
+    show('btn-start-turn', mine && status === 'idle');
+    show('teammate-controls', !mine && isTurnActive && room.players[myName].team === room.turn.teamIndex);
 
-document.getElementById('btn-skip').addEventListener('click', () => {
-    if (!isTurnActive) return; 
-    socket.emit('skipWord', myRoom);
-});
-
-// NEW: Emits the time left when a word is guessed so the server knows how much carry-over to award
-document.getElementById('btn-got-it').addEventListener('click', () => {
-    socket.emit('wordGuessed', { roomCode: myRoom, timeLeft: currentTimeLeft });
-});
-
-socket.on('nextWord', (newWord) => {
-    document.getElementById('current-word').innerText = newWord;
-});
-
-socket.on('roundOver', (roomData) => {
-    clearInterval(turnInterval); isTurnActive = false;
-    document.getElementById('btn-pause').classList.add('hidden');
-    
-    let msg = 'Round Over! Bucket is empty.';
-    if (roomData.carryOver) {
-        msg += `\n\n${activePlayerNameGlobal} keeps ${roomData.carryOver.time} seconds for the next round!`;
+    // Also offered on the pause overlay, so a vanished actor can't strand the game.
+    for (const [btnId, parent] of [['btn-skip-turn', 'waiting-player-view'], ['btn-skip-paused', 'pause-overlay']]) {
+        if (!$(btnId)) {
+            const b = document.createElement('button'); b.id = btnId;
+            b.className = 'mt-4 underline text-gray-500 font-bold';
+            b.onclick = () => confirm("End this player's turn?") && socket.emit('skipTurn', { turnId });
+            $(parent).appendChild(b);
+        }
+        $(btnId).innerText = `Skip ${actor}'s turn`;
+        show(btnId, away || (isHost && !mine));
     }
-    alert(msg);
-    
-    updateGameUI(roomData);
+    keepAwake(mine && status !== 'idle');
+}
+
+// Taps made while disconnected are dropped instead of replayed later.
+const act = (event, extra = {}) => { if (socket.connected) socket.emit(event, { turnId, ...extra }); };
+$('btn-start-turn').addEventListener('click', () => act('startTurn'));
+$('btn-pause').addEventListener('click', () => act('pauseGame'));
+$('btn-resume').addEventListener('click', () => act('resumeGame'));
+$('btn-skip').addEventListener('click', () => act('skipWord'));
+$('btn-got-it').addEventListener('click', () => act('wordGuessed', { word: currentWord }));
+
+socket.on('roundOver', ({ keeper, time }) => {
+    // A toast, not alert(), because alert() freezes the page until dismissed.
+    const el = document.createElement('div');
+    el.className = 'fixed top-10 left-4 right-4 z-50 bg-indigo-600 text-white font-bold text-center p-4 rounded-xl';
+    el.innerText = 'Round over! Bucket is empty.' + (keeper ? ` ${keeper} keeps ${time} seconds.` : '');
+    document.body.appendChild(el); setTimeout(() => el.remove(), 5000);
 });
 
-socket.on('gameOver', (roomData) => {
-    clearInterval(turnInterval); isTurnActive = false;
-    document.getElementById('btn-pause').classList.add('hidden');
-    
-    document.getElementById('game-banner').classList.add('hidden');
-    
-    let maxScore = -1;
-    roomData.teams.forEach(t => { if(t.score > maxScore) maxScore = t.score; });
-    
-    const winningTeams = roomData.teams.filter(t => t.score === maxScore);
-    const winnerNames = winningTeams.map(t => t.name).join(' & ');
-    
-    document.getElementById('winner-text').innerText = winnerNames;
-    
-    const finalScoresDiv = document.getElementById('final-scores');
-    finalScoresDiv.innerHTML = roomData.teams.sort((a,b) => b.score - a.score).map((t, i) => {
-        let medal = i === 0 ? '🥇' : (i === 1 ? '🥈' : (i === 2 ? '🥉' : ''));
-        return `<div class="flex justify-between border-b pb-1 last:border-0"><span class="font-bold">${medal} ${t.name}</span><span class="text-indigo-600 font-black">${t.score}</span></div>`;
-    }).join('');
-    
-    showScreen('winner');
-    launchConfetti();
-    playBeep(523.25, 0.1, 'square'); 
-    setTimeout(() => playBeep(659.25, 0.1, 'square'), 150); 
-    setTimeout(() => playBeep(783.99, 0.4, 'square'), 300); 
-    
-    localStorage.removeItem('niab_roomCode'); 
-});
+let winnerShown = false;
+function showWinner(room) {
+    if (winnerShown) return; winnerShown = true;
+    clearInterval(turnInterval); keepAwake(false); show('pause-overlay', false); show('game-banner', false);
+    localStorage.removeItem('niab_roomCode');
+    const sorted = [...room.teams].sort((a, b) => b.score - a.score);
+    $('winner-text').innerText = sorted.filter(t => t.score === sorted[0].score).map(t => t.name).join(' & ');
+    $('final-scores').innerHTML = sorted.map((t, i) => `<div class="flex justify-between border-b pb-1"><span>${['🥇','🥈','🥉'][i] || ''} ${t.name}</span><span class="text-indigo-600 font-black">${t.score}</span></div>`).join('');
+    showScreen('winner'); show('game-banner', false); launchConfetti(); playBeep(783.99, 0.4, 'square');
+}
